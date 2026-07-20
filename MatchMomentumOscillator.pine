@@ -1,0 +1,118 @@
+//@version=5
+// ============================================================================
+//  MATCH MOMENTUM OSCILLATOR  [MMO]
+//  Inspired by the FIFA World Cup "Match Momentum" graphic.
+//
+//  Concept:
+//    Instead of two football teams attacking each other, we track the two
+//    market "teams": BUYERS vs SELLERS.
+//      * Bars ABOVE the zero line  = BUY-side dominance  (bulls on the attack)
+//      * Bars BELOW the zero line  = SELL-side dominance (bears on the attack)
+//      * Bar HEIGHT + COLOR gradient = the EXTENT / intensity of that dominance
+//      * The slow "Regime" wave shows who owns the current phase of the "match".
+//
+//  Momentum engine (the innovation):
+//    Each bar is scored like a moment in a match by fusing three forces:
+//      1) ORDER-FLOW BALANCE  - where price settled inside the bar, volume-weighted
+//                               (who actually "won the possession" of that bar)
+//      2) VOLATILITY EXPANSION - the bar's true range vs ATR
+//                               (a big attacking surge counts more than a lazy pass)
+//      3) VWAP REGIME BIAS    - how deep price sits in buyer/seller territory
+//                               relative to the volume-weighted "fair" price
+//                               (playing in the opponent's half)
+//    The three are combined, ATR/volume-normalized so the scale is comparable
+//    across any symbol or timeframe, then smoothed into a fast oscillator and a
+//    slow regime wave.
+// ============================================================================
+
+indicator("Match Momentum Oscillator [MMO]", shorttitle="MMO", overlay=false, precision=2)
+
+// ----------------------------------------------------------------------------
+// Inputs
+// ----------------------------------------------------------------------------
+grpCalc = "⚙️ Momentum Engine"
+flowLen   = input.int(14,  "Volume Normalization Length", minval=1,  group=grpCalc, tooltip="Lookback for average volume used to normalize order flow.")
+atrLen    = input.int(14,  "ATR / Volatility Length",     minval=1,  group=grpCalc)
+smoothLen = input.int(5,   "Fast Smoothing (oscillator)", minval=1,  group=grpCalc, tooltip="Smoothing for the reactive momentum histogram.")
+regimeLen = input.int(34,  "Slow Smoothing (regime wave)",minval=1,  group=grpCalc, tooltip="Smoothing for the dominant-side regime wave.")
+useVWAP   = input.bool(true,"Include VWAP Regime Bias",              group=grpCalc)
+vwapW     = input.float(1.0,"VWAP Bias Weight",           minval=0.0, step=0.1, group=grpCalc)
+
+grpViz = "🎨 Visuals & Signals"
+thr        = input.float(1.5, "Strong Dominance Threshold", step=0.1, group=grpViz, tooltip="Level marking a strong buy/sell surge.")
+showRegime = input.bool(true, "Show Regime Wave & Fill",             group=grpViz)
+showBg     = input.bool(true, "Tint Background by Regime",           group=grpViz)
+adaptive   = input.bool(true, "Adaptive Gradient Scaling",           group=grpViz, tooltip="Auto-scale colors to recent volatility of the oscillator.")
+
+// ----------------------------------------------------------------------------
+// Core calculations
+// ----------------------------------------------------------------------------
+atr    = ta.atr(atrLen)
+rng    = math.max(high - low, syminfo.mintick)          // guard against zero range
+avgVol = ta.sma(volume, flowLen)
+
+// 1) Order-flow balance: where did the close settle inside the bar? (-1..+1)
+//    +1 = buyers slammed price to the high, -1 = sellers pinned it to the low.
+barBalance = (2.0 * close - high - low) / rng
+netFlow    = volume * barBalance                         // signed, volume-weighted flow
+
+// Normalize flow by average volume -> comparable across time & symbols
+normFlow = avgVol > 0 ? netFlow / avgVol : 0.0
+
+// 2) Volatility expansion: reward decisive, high-range "attacks"
+volaWeight = atr > 0 ? rng / atr : 1.0
+
+// 3) VWAP regime bias: how far into buyer/seller territory price is trading
+vwapVal  = ta.vwap
+vwapBias = (useVWAP and atr > 0) ? (close - vwapVal) / atr : 0.0
+
+// Fuse the forces into a raw per-bar momentum score
+rawMomo = normFlow * volaWeight + vwapW * vwapBias
+
+// Fast oscillator (the histogram) + slow regime wave
+momo   = ta.ema(rawMomo, smoothLen)
+regime = ta.ema(rawMomo, regimeLen)
+
+// ----------------------------------------------------------------------------
+// Extent-based gradient coloring (the "intensity" of dominance)
+// ----------------------------------------------------------------------------
+scale = adaptive ? math.max(ta.stdev(momo, 100) * 2.0, 0.5) : math.max(thr, 0.5)
+
+buyCol  = color.from_gradient(momo,  0.0,   scale, color.new(#26a69a, 55), color.new(#00e676, 0))
+sellCol = color.from_gradient(momo, -scale, 0.0,   color.new(#ff1744, 0),  color.new(#ff6d00, 55))
+histCol = momo >= 0 ? buyCol : sellCol
+
+// ----------------------------------------------------------------------------
+// Plots
+// ----------------------------------------------------------------------------
+// Zero baseline (also used as a fill anchor)
+zeroPlot = plot(0.0, "Zero Line", color=color.new(color.gray, 40), linewidth=1)
+
+// Momentum histogram: buy dominance above, sell dominance below
+plot(momo, "Momentum", style=plot.style_columns, color=histCol)
+
+// Regime wave + fill toward zero to shade the dominant side
+regCol   = regime >= 0 ? color.new(#00e676, 0) : color.new(#ff1744, 0)
+regPlot  = plot(showRegime ? regime : na, "Regime Wave", color=regCol, linewidth=2)
+fill(regPlot, zeroPlot, color = showRegime ? (regime >= 0 ? color.new(#00e676, 88) : color.new(#ff1744, 88)) : na, title="Regime Fill")
+
+// Strong-dominance threshold guides
+hline(thr,  "Strong Buy Zone",  color=color.new(color.green, 65), linestyle=hline.style_dashed)
+hline(-thr, "Strong Sell Zone", color=color.new(color.red, 65),   linestyle=hline.style_dashed)
+
+// Background tint by regime side
+bgcolor(showBg ? (regime >= 0 ? color.new(#00e676, 94) : color.new(#ff1744, 94)) : na, title="Regime Background")
+
+// ----------------------------------------------------------------------------
+// Signals & Alerts (momentum handover between the two "teams")
+// ----------------------------------------------------------------------------
+buyFlip  = ta.crossover(momo, 0.0)
+sellFlip = ta.crossunder(momo, 0.0)
+
+plotshape(buyFlip,  title="Buy Takeover",  location=location.bottom, style=shape.triangleup,   size=size.tiny, color=color.new(#00e676, 0))
+plotshape(sellFlip, title="Sell Takeover", location=location.top,    style=shape.triangledown, size=size.tiny, color=color.new(#ff1744, 0))
+
+alertcondition(buyFlip,               title="Buy-side Takeover",  message="MMO: Buyers took control (momentum crossed above zero) on {{ticker}} {{interval}}")
+alertcondition(sellFlip,              title="Sell-side Takeover", message="MMO: Sellers took control (momentum crossed below zero) on {{ticker}} {{interval}}")
+alertcondition(ta.crossover(momo, thr),  title="Strong Buy Surge",  message="MMO: Strong BUY dominance surge on {{ticker}} {{interval}}")
+alertcondition(ta.crossunder(momo, -thr), title="Strong Sell Surge", message="MMO: Strong SELL dominance surge on {{ticker}} {{interval}}")
