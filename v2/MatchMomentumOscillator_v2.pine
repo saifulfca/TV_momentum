@@ -1,0 +1,186 @@
+//@version=5
+// ============================================================================
+//  MATCH MOMENTUM OSCILLATOR  v2  [MMO v2]
+//  Inspired by the FIFA World Cup "Match Momentum" graphic.
+//
+//  BUYERS vs SELLERS around a zero line:
+//    * Above zero = buy-side dominance    * Below zero = sell-side dominance
+//    * Bar height + gradient = extent     * Regime wave = who owns the phase
+//
+//  v2 adds on top of the v1 momentum engine:
+//    (A) DIVERGENCE DETECTOR  - RSI/CVD-style regular & hidden divergences
+//                               between price and the momentum oscillator.
+//    (B) MULTI-TIMEFRAME (MTF) CONFIRMATION - a higher-timeframe read of the
+//                               same engine; signals are gated by HTF agreement
+//                               and an HTF bias ribbon is drawn.
+// ============================================================================
+
+indicator("Match Momentum Oscillator v2 [MMO v2]", shorttitle="MMO v2", overlay=false, precision=2, max_lines_count=300, max_labels_count=300)
+
+// ----------------------------------------------------------------------------
+// Inputs
+// ----------------------------------------------------------------------------
+grpCalc = "1. Momentum Engine"
+flowLen   = input.int(14,  "Volume Normalization Length", minval=1,  group=grpCalc, tooltip="Lookback for average volume used to normalize order flow.")
+atrLen    = input.int(14,  "ATR / Volatility Length",     minval=1,  group=grpCalc)
+smoothLen = input.int(5,   "Fast Smoothing (oscillator)", minval=1,  group=grpCalc)
+regimeLen = input.int(34,  "Slow Smoothing (regime wave)",minval=1,  group=grpCalc)
+useVWAP   = input.bool(true,"Include VWAP Regime Bias",              group=grpCalc)
+vwapW     = input.float(1.0,"VWAP Bias Weight",           minval=0.0, step=0.1, group=grpCalc)
+
+grpMTF = "2. Multi-Timeframe Confirmation"
+useMTF     = input.bool(true,  "Enable HTF Confirmation",           group=grpMTF)
+htfSel     = input.timeframe("60", "Higher Timeframe",              group=grpMTF, tooltip="Timeframe used to confirm the lower-timeframe signal. Should be higher than the chart TF.")
+gateSignals= input.bool(true,  "Only signal when HTF agrees",       group=grpMTF, tooltip="Buy takeovers require HTF momentum > 0; sell takeovers require HTF momentum < 0.")
+showRibbon = input.bool(true,  "Show HTF Bias Ribbon",              group=grpMTF)
+
+grpDiv = "3. Divergence Detector"
+useDiv     = input.bool(true, "Enable Divergence Detection",        group=grpDiv)
+showRegular= input.bool(true, "Show Regular Divergence",            group=grpDiv, tooltip="Reversal signal: price makes a new extreme, momentum does not.")
+showHidden = input.bool(false,"Show Hidden Divergence",             group=grpDiv, tooltip="Continuation signal: momentum makes a new extreme, price does not.")
+pivLeft    = input.int(5,  "Pivot Lookback Left",  minval=1,        group=grpDiv)
+pivRight   = input.int(5,  "Pivot Lookback Right", minval=1,        group=grpDiv)
+divMaxBars = input.int(60, "Max Bars Between Pivots", minval=5,     group=grpDiv)
+
+grpViz = "4. Visuals & Signals"
+thr        = input.float(1.5, "Strong Dominance Threshold", step=0.1, group=grpViz)
+showRegime = input.bool(true, "Show Regime Wave & Fill",             group=grpViz)
+showBg     = input.bool(true, "Tint Background by Regime",           group=grpViz)
+adaptive   = input.bool(true, "Adaptive Gradient Scaling",           group=grpViz)
+
+// ----------------------------------------------------------------------------
+// Momentum engine (shared, callable for MTF via request.security)
+// ----------------------------------------------------------------------------
+mmoMomentum(int _flowLen, int _atrLen, int _smoothLen, bool _useVWAP, float _vwapW) =>
+    _atr    = ta.atr(_atrLen)
+    _rng    = math.max(high - low, syminfo.mintick)
+    _avgVol = ta.sma(volume, _flowLen)
+    _barBalance = (2.0 * close - high - low) / _rng
+    _netFlow    = volume * _barBalance
+    _normFlow   = _avgVol > 0 ? _netFlow / _avgVol : 0.0
+    _volaWeight = _atr > 0 ? _rng / _atr : 1.0
+    _vwapBias   = (_useVWAP and _atr > 0) ? (close - ta.vwap) / _atr : 0.0
+    _raw        = _normFlow * _volaWeight + _vwapW * _vwapBias
+    _fast   = ta.ema(_raw, _smoothLen)
+    _slow   = ta.ema(_raw, regimeLen)
+    [_fast, _slow]
+
+[momo, regime] = mmoMomentum(flowLen, atrLen, smoothLen, useVWAP, vwapW)
+
+// ----------------------------------------------------------------------------
+// Multi-timeframe confirmation
+// ----------------------------------------------------------------------------
+[htfMomoRaw, htfRegimeRaw] = request.security(syminfo.tickerid, useMTF ? htfSel : timeframe.period, mmoMomentum(flowLen, atrLen, smoothLen, useVWAP, vwapW), lookahead=barmerge.lookahead_off)
+htfMomo   = useMTF ? htfMomoRaw   : momo
+htfRegime = useMTF ? htfRegimeRaw : regime
+
+htfBull = htfMomo >= 0
+htfBear = htfMomo < 0
+
+// ----------------------------------------------------------------------------
+// Extent-based gradient coloring
+// ----------------------------------------------------------------------------
+scale = adaptive ? math.max(ta.stdev(momo, 100) * 2.0, 0.5) : math.max(thr, 0.5)
+buyCol  = color.from_gradient(momo,  0.0,   scale, color.new(#26a69a, 55), color.new(#00e676, 0))
+sellCol = color.from_gradient(momo, -scale, 0.0,   color.new(#ff1744, 0),  color.new(#ff6d00, 55))
+histCol = momo >= 0 ? buyCol : sellCol
+
+// ----------------------------------------------------------------------------
+// Plots
+// ----------------------------------------------------------------------------
+zeroPlot = plot(0.0, "Zero Line", color=color.new(color.gray, 40), linewidth=1)
+plot(momo, "Momentum", style=plot.style_columns, color=histCol)
+
+regCol  = regime >= 0 ? color.new(#00e676, 0) : color.new(#ff1744, 0)
+regPlot = plot(showRegime ? regime : na, "Regime Wave", color=regCol, linewidth=2)
+fill(regPlot, zeroPlot, color = showRegime ? (regime >= 0 ? color.new(#00e676, 88) : color.new(#ff1744, 88)) : na, title="Regime Fill")
+
+hline(thr,  "Strong Buy Zone",  color=color.new(color.green, 65), linestyle=hline.style_dashed)
+hline(-thr, "Strong Sell Zone", color=color.new(color.red, 65),   linestyle=hline.style_dashed)
+
+bgcolor(showBg ? (regime >= 0 ? color.new(#00e676, 94) : color.new(#ff1744, 94)) : na, title="Regime Background")
+
+// HTF bias ribbon at the bottom of the pane
+plotshape(useMTF and showRibbon and htfBull, title="HTF Bull", location=location.bottom, style=shape.square, size=size.auto, color=color.new(#00c853, 40))
+plotshape(useMTF and showRibbon and htfBear, title="HTF Bear", location=location.bottom, style=shape.square, size=size.auto, color=color.new(#d50000, 40))
+
+// ----------------------------------------------------------------------------
+// Takeover signals (gated by HTF agreement when enabled)
+// ----------------------------------------------------------------------------
+rawBuyFlip  = ta.crossover(momo, 0.0)
+rawSellFlip = ta.crossunder(momo, 0.0)
+
+buyFlip  = rawBuyFlip  and (not (useMTF and gateSignals) or htfBull)
+sellFlip = rawSellFlip and (not (useMTF and gateSignals) or htfBear)
+
+plotshape(buyFlip,  title="Buy Takeover",  location=location.bottom, style=shape.triangleup,   size=size.tiny, color=color.new(#00e676, 0))
+plotshape(sellFlip, title="Sell Takeover", location=location.top,    style=shape.triangledown, size=size.tiny, color=color.new(#ff1744, 0))
+
+// ----------------------------------------------------------------------------
+// Divergence detector (price vs momentum oscillator)
+//   Regular Bull : price Lower-Low  + momentum Higher-Low   -> reversal up
+//   Regular Bear : price Higher-High+ momentum Lower-High    -> reversal down
+//   Hidden  Bull : price Higher-Low + momentum Lower-Low     -> continuation up
+//   Hidden  Bear : price Lower-High + momentum Higher-High   -> continuation down
+// ----------------------------------------------------------------------------
+phFound = ta.pivothigh(momo, pivLeft, pivRight)
+plFound = ta.pivotlow(momo,  pivLeft, pivRight)
+
+var float prevPH   = na
+var int   prevPHbar= na
+var float prevPHpr = na
+var float prevPL   = na
+var int   prevPLbar= na
+var float prevPLpr = na
+
+bearRegular = false
+bearHidden  = false
+bullRegular = false
+bullHidden  = false
+
+if useDiv and not na(phFound)
+    curPr = high[pivRight]
+    if not na(prevPH) and (bar_index - prevPHbar) <= divMaxBars
+        // momentum at this pivot vs previous pivot
+        if showRegular and phFound < prevPH and curPr > prevPHpr
+            bearRegular := true
+        if showHidden and phFound > prevPH and curPr < prevPHpr
+            bearHidden := true
+    prevPH   := phFound
+    prevPHbar:= bar_index
+    prevPHpr := curPr
+
+if useDiv and not na(plFound)
+    curPr = low[pivRight]
+    if not na(prevPL) and (bar_index - prevPLbar) <= divMaxBars
+        if showRegular and plFound > prevPL and curPr < prevPLpr
+            bullRegular := true
+        if showHidden and plFound < prevPL and curPr > prevPLpr
+            bullHidden := true
+    prevPL   := plFound
+    prevPLbar:= bar_index
+    prevPLpr := curPr
+
+// Draw divergence lines + labels on the oscillator (offset back to the pivot bar)
+if bearRegular
+    line.new(prevPHbar, prevPH, bar_index - pivRight, phFound, color=color.new(#ff1744, 0), width=2)
+    label.new(bar_index - pivRight, phFound, "Bear", style=label.style_label_down, color=color.new(#ff1744, 20), textcolor=color.white, size=size.tiny)
+if bearHidden
+    line.new(prevPHbar, prevPH, bar_index - pivRight, phFound, color=color.new(#ff8a80, 0), width=1, style=line.style_dashed)
+    label.new(bar_index - pivRight, phFound, "H-Bear", style=label.style_label_down, color=color.new(#ff8a80, 20), textcolor=color.black, size=size.tiny)
+if bullRegular
+    line.new(prevPLbar, prevPL, bar_index - pivRight, plFound, color=color.new(#00e676, 0), width=2)
+    label.new(bar_index - pivRight, plFound, "Bull", style=label.style_label_up, color=color.new(#00e676, 20), textcolor=color.black, size=size.tiny)
+if bullHidden
+    line.new(prevPLbar, prevPL, bar_index - pivRight, plFound, color=color.new(#b9f6ca, 0), width=1, style=line.style_dashed)
+    label.new(bar_index - pivRight, plFound, "H-Bull", style=label.style_label_up, color=color.new(#b9f6ca, 20), textcolor=color.black, size=size.tiny)
+
+// ----------------------------------------------------------------------------
+// Alerts
+// ----------------------------------------------------------------------------
+alertcondition(buyFlip,  title="Buy-side Takeover (HTF-confirmed)",  message="MMO v2: Buyers took control (HTF-confirmed) on {{ticker}} {{interval}}")
+alertcondition(sellFlip, title="Sell-side Takeover (HTF-confirmed)", message="MMO v2: Sellers took control (HTF-confirmed) on {{ticker}} {{interval}}")
+alertcondition(bullRegular, title="Regular Bullish Divergence", message="MMO v2: Regular BULLISH divergence on {{ticker}} {{interval}}")
+alertcondition(bearRegular, title="Regular Bearish Divergence", message="MMO v2: Regular BEARISH divergence on {{ticker}} {{interval}}")
+alertcondition(bullHidden,  title="Hidden Bullish Divergence",  message="MMO v2: Hidden BULLISH divergence on {{ticker}} {{interval}}")
+alertcondition(bearHidden,  title="Hidden Bearish Divergence",  message="MMO v2: Hidden BEARISH divergence on {{ticker}} {{interval}}")

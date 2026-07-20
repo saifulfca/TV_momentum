@@ -1,0 +1,160 @@
+//@version=5
+// ============================================================================
+//  MATCH MOMENTUM STRATEGY  v2  [MMO Strategy]
+//  Backtestable strategy built on the Match Momentum Oscillator engine.
+//
+//  Logic:
+//    * Entry driven by the buy/sell "takeover" (momentum zero-cross), optionally
+//      confirmed by a higher timeframe (HTF) reading of the same engine.
+//    * Optional divergence entries (regular divergence) for reversal setups.
+//    * ATR-based stop-loss and take-profit, plus a momentum-flip exit.
+//    * Configurable trade direction, session filter, and risk sizing.
+//
+//  NOTE: For research/backtesting only. Not financial advice. Past performance
+//        does not guarantee future results. Always forward-test before use.
+// ============================================================================
+
+strategy("Match Momentum Strategy v2 [MMO]", shorttitle="MMO Strat v2", overlay=true,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=10,
+     initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.04,
+     slippage=2, pyramiding=0, calc_on_every_tick=false, process_orders_on_close=true)
+
+// ----------------------------------------------------------------------------
+// Inputs
+// ----------------------------------------------------------------------------
+grpCalc = "1. Momentum Engine"
+flowLen   = input.int(14,  "Volume Normalization Length", minval=1,  group=grpCalc)
+atrLen    = input.int(14,  "ATR / Volatility Length",     minval=1,  group=grpCalc)
+smoothLen = input.int(5,   "Fast Smoothing",              minval=1,  group=grpCalc)
+regimeLen = input.int(34,  "Slow Smoothing (regime)",     minval=1,  group=grpCalc)
+useVWAP   = input.bool(true,"Include VWAP Regime Bias",              group=grpCalc)
+vwapW     = input.float(1.0,"VWAP Bias Weight",           minval=0.0, step=0.1, group=grpCalc)
+
+grpEntry = "2. Entry Logic"
+tradeDir   = input.string("Both", "Trade Direction", options=["Both","Long Only","Short Only"], group=grpEntry)
+useMTF     = input.bool(true,  "Require HTF Confirmation", group=grpEntry)
+htfSel     = input.timeframe("60", "Higher Timeframe",     group=grpEntry)
+useRegime  = input.bool(true,  "Require Regime Agreement (slow wave)", group=grpEntry, tooltip="Longs need regime>0, shorts need regime<0 on the chart TF.")
+useDivEntry= input.bool(false, "Also Enter on Regular Divergence", group=grpEntry)
+pivLeft    = input.int(5, "Divergence Pivot Left",  minval=1, group=grpEntry)
+pivRight   = input.int(5, "Divergence Pivot Right", minval=1, group=grpEntry)
+divMaxBars = input.int(60,"Max Bars Between Pivots", minval=5, group=grpEntry)
+
+grpExit = "3. Risk / Exit"
+useATRstop = input.bool(true, "Use ATR Stop / Target", group=grpExit)
+slMult     = input.float(2.0, "Stop-Loss (x ATR)",   minval=0.1, step=0.1, group=grpExit)
+tpMult     = input.float(3.0, "Take-Profit (x ATR)", minval=0.1, step=0.1, group=grpExit)
+exitOnFlip = input.bool(true, "Exit on Opposite Momentum Flip", group=grpExit)
+
+grpFilter = "4. Filters"
+useSession = input.bool(false, "Restrict to Session", group=grpFilter)
+sessVal    = input.session("0930-1600", "Session", group=grpFilter)
+useDateWin = input.bool(false, "Restrict to Date Range", group=grpFilter)
+startDate  = input.time(timestamp("01 Jan 2020 00:00"), "Start", group=grpFilter)
+endDate    = input.time(timestamp("01 Jan 2030 00:00"), "End",   group=grpFilter)
+
+// ----------------------------------------------------------------------------
+// Momentum engine
+// ----------------------------------------------------------------------------
+mmoMomentum(int _flowLen, int _atrLen, int _smoothLen, bool _useVWAP, float _vwapW) =>
+    _atr    = ta.atr(_atrLen)
+    _rng    = math.max(high - low, syminfo.mintick)
+    _avgVol = ta.sma(volume, _flowLen)
+    _barBalance = (2.0 * close - high - low) / _rng
+    _netFlow    = volume * _barBalance
+    _normFlow   = _avgVol > 0 ? _netFlow / _avgVol : 0.0
+    _volaWeight = _atr > 0 ? _rng / _atr : 1.0
+    _vwapBias   = (_useVWAP and _atr > 0) ? (close - ta.vwap) / _atr : 0.0
+    _raw        = _normFlow * _volaWeight + _vwapW * _vwapBias
+    [ta.ema(_raw, _smoothLen), ta.ema(_raw, regimeLen)]
+
+[momo, regime] = mmoMomentum(flowLen, atrLen, smoothLen, useVWAP, vwapW)
+[htfMomo, _htfRegime] = request.security(syminfo.tickerid, useMTF ? htfSel : timeframe.period, mmoMomentum(flowLen, atrLen, smoothLen, useVWAP, vwapW), lookahead=barmerge.lookahead_off)
+
+htfBull = not useMTF or htfMomo >= 0
+htfBear = not useMTF or htfMomo < 0
+
+// ----------------------------------------------------------------------------
+// Divergence (regular only, for entries)
+// ----------------------------------------------------------------------------
+phFound = ta.pivothigh(momo, pivLeft, pivRight)
+plFound = ta.pivotlow(momo,  pivLeft, pivRight)
+var float prevPH    = na
+var int   prevPHbar = na
+var float prevPHpr  = na
+var float prevPL    = na
+var int   prevPLbar = na
+var float prevPLpr  = na
+bearRegular = false
+bullRegular = false
+if not na(phFound)
+    curPr = high[pivRight]
+    if not na(prevPH) and (bar_index - prevPHbar) <= divMaxBars and phFound < prevPH and curPr > prevPHpr
+        bearRegular := true
+    prevPH    := phFound
+    prevPHbar := bar_index
+    prevPHpr  := curPr
+if not na(plFound)
+    curPr = low[pivRight]
+    if not na(prevPL) and (bar_index - prevPLbar) <= divMaxBars and plFound > prevPL and curPr < prevPLpr
+        bullRegular := true
+    prevPL    := plFound
+    prevPLbar := bar_index
+    prevPLpr  := curPr
+
+// ----------------------------------------------------------------------------
+// Filters
+// ----------------------------------------------------------------------------
+inSession = not useSession or not na(time(timeframe.period, sessVal))
+inDates   = not useDateWin or (time >= startDate and time <= endDate)
+canTrade  = inSession and inDates
+
+allowLong  = tradeDir == "Both" or tradeDir == "Long Only"
+allowShort = tradeDir == "Both" or tradeDir == "Short Only"
+
+// ----------------------------------------------------------------------------
+// Entry conditions
+// ----------------------------------------------------------------------------
+buyFlip  = ta.crossover(momo, 0.0)
+sellFlip = ta.crossunder(momo, 0.0)
+
+regimeLongOK  = not useRegime or regime >= 0
+regimeShortOK = not useRegime or regime < 0
+
+longSignal  = allowLong  and canTrade and htfBull and regimeLongOK  and (buyFlip  or (useDivEntry and bullRegular))
+shortSignal = allowShort and canTrade and htfBear and regimeShortOK and (sellFlip or (useDivEntry and bearRegular))
+
+// ----------------------------------------------------------------------------
+// Orders
+// ----------------------------------------------------------------------------
+atr = ta.atr(atrLen)
+
+if longSignal
+    strategy.entry("Long", strategy.long)
+if shortSignal
+    strategy.entry("Short", strategy.short)
+
+// ATR stop / target
+if useATRstop
+    if strategy.position_size > 0
+        stopL = strategy.position_avg_price - slMult * atr
+        tpL   = strategy.position_avg_price + tpMult * atr
+        strategy.exit("L-Exit", from_entry="Long", stop=stopL, limit=tpL)
+    if strategy.position_size < 0
+        stopS = strategy.position_avg_price + slMult * atr
+        tpS   = strategy.position_avg_price - tpMult * atr
+        strategy.exit("S-Exit", from_entry="Short", stop=stopS, limit=tpS)
+
+// Momentum-flip exits
+if exitOnFlip
+    if strategy.position_size > 0 and sellFlip
+        strategy.close("Long", comment="Flip")
+    if strategy.position_size < 0 and buyFlip
+        strategy.close("Short", comment="Flip")
+
+// ----------------------------------------------------------------------------
+// Visuals
+// ----------------------------------------------------------------------------
+plotshape(longSignal,  title="Long",  location=location.belowbar, style=shape.triangleup,   size=size.tiny, color=color.new(#00e676, 0))
+plotshape(shortSignal, title="Short", location=location.abovebar, style=shape.triangledown, size=size.tiny, color=color.new(#ff1744, 0))
+bgcolor(useMTF ? (htfMomo >= 0 ? color.new(#00e676, 92) : color.new(#ff1744, 92)) : na, title="HTF Bias")
